@@ -2,7 +2,20 @@
 
 [English README](../../README.md) · [中文说明](../../README.zh-CN.md)
 
-## Current source: 0.3.1
+## Current source: 0.3.2
+
+Version 0.3.2 addresses [#6](https://github.com/Lorentz-Caldfilis/fish-proteus817-skill/issues/6).
+Both stock MCS8051 parts were checked on Proteus 8.17 SP2 build 8.17.37159.
+Each test used a new single-sheet project with a DS18B20 on the MCU's first
+pin. Native simulation and save reproduced the CDB error on 0.3.1. With the
+fix, a save without edits preserved both ROOT.CDB and ROOT.DSN byte for byte.
+After a resistor edit the native netlist still contained the expected data
+connection. The reporter's project was unavailable.
+
+The release includes `SHA256SUMS` and `VALIDATION-0.3.2.json` with artifact
+identities and the checks performed on this version.
+
+## Previous release: 0.3.1
 
 Version 0.3.1 improves desktop setup, preserves custom runtime paths in the
 bounded tools, and checks both measured frequencies when verifying counters.

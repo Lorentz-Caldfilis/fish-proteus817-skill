@@ -110,6 +110,7 @@
     "tests/test_generic_firmware.py",
     "tests/test_generic_property_body.py",
     "tests/test_led_observation.py",
+    "tests/test_mcs8051.py",
     "tests/test_native_structure_sequence.py",
     "tests/test_pin_observation.py",
     "tests/test_project_metadata.py",
@@ -143,5 +144,5 @@
     "tools/vendor_provenance.py"
   ],
   "schema": "fish-proteus.public-source.v1",
-  "version": "0.3.1"
+  "version": "0.3.2"
 }

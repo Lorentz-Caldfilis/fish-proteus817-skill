@@ -30,17 +30,82 @@ def _short(value):
     return bytes([len(raw)]) + raw
 
 
+def _package_pins(geometry, lines):
+    """Resolve one selected package in symbol order, including explicit power pins."""
+    pin_types = {'IP': 1, 'OP': 2, 'IO': 3, 'PP': 7}
+    symbols = {pin['name']: pin for pin in geometry}
+    mapping, power_pins, physical, common = {}, set(), set(), set()
+    elements = gate_swap = 0
+    pin_swap_groups = []
+    for raw in lines:
+        # AT89C51 wraps each declaration in braces. AT89C52 uses bare lines.
+        line = raw[1:-1].strip() if raw.startswith('{') and raw.endswith('}') else raw
+        if re.fullmatch(r'ELEMENTS\s*=\s*1', line):
+            elements += 1
+            continue
+        if re.fullmatch(r'GATESWAP\s*=\s*FALSE', line):
+            gate_swap += 1
+            _need(gate_swap == 1, 'Duplicate gate swap declaration')
+            continue
+        group = re.fullmatch(r'COMMON\s*=\s*([^{}]+)', line)
+        if group:
+            names = [value.strip() for value in group[1].split(',')]
+            _need(not common and all(names) and len(set(names)) == len(names),
+                  'Duplicate or invalid common-pin declaration')
+            common = set(names)
+            continue
+        swap = re.fullmatch(r'PINSWAP\s*=\s*([^{}]+)', line)
+        if swap:
+            names = [value.strip() for value in swap[1].split(',')]
+            _need(len(names) >= 2 and all(names) and len(set(names)) == len(names),
+                  'Invalid pin swap declaration')
+            pin_swap_groups.append(set(names))
+            continue
+        pin_entry = re.fullmatch(r'(?:(PIN|IP|OP|IO)\s+"([^"{}]+)"|PP\s+\(([^(){}]+)\))\s*=\s*'
+                                 r'([A-Za-z0-9]+(?:/[A-Za-z0-9]+)*|\*)', line)
+        _need(pin_entry is not None, f'Unsupported single-unit package mapping: {raw}')
+        kind, logical, power, numbers = pin_entry.groups()
+        name = logical or power
+        _need(name not in mapping and name not in power_pins, f'Duplicate package pin mapping: {name}')
+        pads = numbers.split('/') if numbers != '*' else []
+        _need(len(set(pads)) == len(pads) and not physical.intersection(pads),
+              'A package pad is mapped more than once')
+        physical.update(pads)
+        if power and name not in symbols:
+            power_pins.add(name)
+            continue
+        # Some PP entries are actual symbol pins. Keep them in the CDB and
+        # check typed declarations against the pin type in the geometry.
+        if kind != 'PIN':
+            _need(name in symbols and (symbols[name]['flags'] & 0xff) == pin_types[kind or 'PP'],
+                  f'Package pin type does not match symbol: {raw}')
+        mapping[name] = numbers
+    _need(elements == 1 and common <= mapping.keys() | power_pins,
+          'Unsupported package units or common pins')
+    _need(all(group <= mapping.keys() for group in pin_swap_groups),
+          'Pin swap declaration names unmapped pins')
+    _need(len(mapping) == len(geometry) and mapping.keys() == symbols.keys(),
+          'Package mapping does not match the symbol pins')
+    # Graphic annotations can be reused. Use the selected package's pad numbers.
+    return [(name, mapping[name]) for name in symbols]
+
+
 def _entities(data):
-    """Read the observed v7 root entity table, retaining pin order and numbers."""
+    """Read v7 ROOT entities, retaining pin order, pad numbers and native instance data."""
+    bridge = bytes.fromhex("0100000001000000000001000000")
     table = _cdb_entity_table_offset(data)
     count = struct.unpack_from("<I", data, table)[0]
     _need(count < 10000, "Too many entity records")
     pos = table + 4
     records = {}
     for _ in range(count):
+        _need(pos + 16 <= len(data), "Truncated entity header")
         index, kind, zero, object_id = struct.unpack_from("<4I", data, pos)
         pos += 16
         ref, _, pos = _lp(data, pos)
+        _need(kind == 2 and zero == 0,
+              f"Unknown entity layout for {ref}: kind={kind}, reserved={zero}")
+        _need(pos + 4 <= len(data), "Truncated entity pin count")
         pin_count = struct.unpack_from("<I", data, pos)[0]
         pos += 4
         _need(pin_count < 256, "Unknown pin layout")
@@ -49,16 +114,24 @@ def _entities(data):
             name, _, pos = _lp(data, pos)
             number, _, pos = _lp(data, pos)
             pins.append((name, number))
-        a, property_index, b = struct.unpack_from("<3I", data, pos)
-        pos += 12
+        # The next word counts opaque bytes belonging to this instance.
+        # Proteus 8.17 writes nine for a DS18B20 after simulation.
+        _need(pos + 4 <= len(data), f"Truncated entity data length for {ref}")
+        size = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        end = pos + size
+        _need(end + 8 + len(bridge) <= len(data), f"Invalid entity data length for {ref}: {size}")
+        model_data = bytes(data[pos:end])
+        property_index, auxiliary = struct.unpack_from("<2I", data, end)
+        pos = end + 8
         # Native ADI property edits change this auxiliary tail word from -1 to
         # 0 on the edited entity. Both exact forms have passed native roundtrips.
-        _need(kind == 2 and zero == a == 0 and b in (0xFFFFFFFF, 0), "Unknown entity layout")
+        _need(auxiliary in (0xFFFFFFFF, 0), f"Unknown entity layout for {ref}: auxiliary={auxiliary}")
         records[ref] = {"index": index, "object_id": object_id,
-                        "property_index": property_index, "pins": pins, "auxiliary": b}
-    _need(data[pos:pos + 14] == bytes.fromhex("0100000001000000000001000000"),
-          "Unknown entity/property table bridge")
-    return records, data[pos:pos + 14]
+                        "property_index": property_index, "pins": pins, "auxiliary": auxiliary,
+                        "model_data": model_data}
+    _need(data[pos:pos + len(bridge)] == bridge, "Unknown entity/property table bridge")
+    return records, bridge
 
 
 def _value_properties(properties, value):
@@ -97,7 +170,8 @@ def _render_component(template, ref, value, x, y, index):
     entity += b"".join(_short(name) + _short(number) for name, number in template["pins"])
     auxiliary = template.get("entity_auxiliary", 0xFFFFFFFF)
     _need(auxiliary in (0xFFFFFFFF, 0), "Unknown entity auxiliary word")
-    entity += struct.pack("<3I", 0, index, auxiliary)
+    model_data = template.get("model_data", b"")
+    entity += struct.pack("<I", len(model_data)) + model_data + struct.pack("<2I", index, auxiliary)
     props = actual_properties.encode("ascii") + b"\0"
     component = struct.pack("<5I", index, 1, 0, 0, 0)
     component += b"".join(_short(text) for text in (ref, value, template["device"], template["package"]))
@@ -105,11 +179,14 @@ def _render_component(template, ref, value, x, y, index):
     return bytes(result), entity, component
 
 
-def template_from_component(project, ref):
+def template_from_component(project, ref, *, entities=None):
     """Extract a complete independent template from a parsed native instance."""
     item = project._components[ref]
-    entities, _ = _entities(project._cdb)
+    if entities is None:
+        entities, _ = _entities(project._cdb)
     entity = entities[ref]
+    _need(entity["property_index"] == item["cdb"]["instance_id"],
+          f"Entity and component property indices disagree for {ref}")
     _need(entity["object_id"] == item["instance_id"] and len(entity["pins"]) == item["pin_count"],
           "Entity and schematic pins disagree")
     tails = []
@@ -168,13 +245,13 @@ class Circuit:
         self._directory = struct.unpack_from("<I", self._dsn, self._root - 4)[0]
         _need(self._dsn[self._directory:self._directory + 2] == b"\x02\0", "Unknown sheet directory")
         _need(self._dsn[self._default - 1] == 255, "Unknown sheet terminator")
-        _, self._bridge = _entities(self._cdb)
+        entities, self._bridge = _entities(self._cdb)
         self.templates = {}
         for ref, item in self._project._components.items():
             device = item["fields"][2]["text"]
             if device in self.templates:
                 continue
-            self.templates[device] = template_from_component(self._project, ref)
+            self.templates[device] = template_from_component(self._project, ref, entities=entities)
         if not self.templates:
             from .device_library import definition_groups
             donor = Project(self._fallback_template)
@@ -198,8 +275,12 @@ class Circuit:
         _need(graph['complete'], f"Unsupported sheet objects: {graph['unknown_ranges']}; missing references: {graph['missing_wire_references']}")
         _need(graph.get('rebuild_complete', False), f"Cannot preserve this layout: {graph.get('unsupported_rebuild', [])}")
         circuit = cls(path, **options)
+        entities, _ = _entities(project._cdb)
         for ref, item in project._components.items():
-            template = template_from_component(project, ref)
+            template = template_from_component(project, ref, entities=entities)
+            # Keep state on this instance only. A new part of the same type
+            # must start with empty data, even if its template came from here.
+            template["model_data"] = entities[ref]["model_data"]
             x, y = struct.unpack_from('<ii', project._dsn, item['xy_offset'])
             circuit._parts.append(dict(ref=ref, device=template['device'], value=item['fields'][1]['text'],
                                        x=x, y=y, template=template, properties={}))
@@ -279,54 +360,12 @@ class Circuit:
         _need(metadata["pin_parse_status"] == "parsed", metadata["pin_parse_status"])
         _need(name != "VPULSE", "VPULSE native instance serialization is not supported; metadata remains readable")
         geometry = symbol_pins(dsn, name)
-        pins = [(pin['name'], pin['number']) for pin in geometry]
         if metadata['pinouts']:
             package = metadata['package']
             _need(package in metadata['pinouts'], 'Missing pin mapping for the selected package')
-            mapping, power_pins, physical, common, elements = {}, set(), set(), set(), 0
-            pin_swap_groups = []
-            for line in metadata['pinouts'][package]:
-                if re.fullmatch(r'\{ELEMENTS\s*=\s*1\}', line):
-                    elements += 1
-                    continue
-                group = re.fullmatch(r'\{COMMON\s*=\s*([^{}]+)\}', line)
-                if group:
-                    names = [value.strip() for value in group[1].split(',')]
-                    _need(not common and all(names) and len(set(names)) == len(names),
-                          'Duplicate or invalid common-pin declaration')
-                    common = set(names)
-                    continue
-                swap = re.fullmatch(r'\{PINSWAP\s*=\s*([^{}]+)\}', line)
-                if swap:
-                    names = [value.strip() for value in swap[1].split(',')]
-                    _need(len(names) >= 2 and all(names) and len(set(names)) == len(names),
-                          'Invalid pin swap declaration')
-                    pin_swap_groups.append(set(names))
-                    continue
-                pin_entry = re.fullmatch(r'\{(?:PIN\s+"([^"{}]+)"|PP\s+\(([^(){}]+)\))\s*=\s*'
-                                         r'([A-Za-z0-9]+(?:/[A-Za-z0-9]+)*|\*)\}', line)
-                _need(pin_entry is not None, f'Unsupported single-unit package mapping: {line}')
-                logical, hidden, numbers = pin_entry.groups()
-                pin_name = logical or hidden
-                _need(pin_name not in mapping and pin_name not in power_pins,
-                      f'Duplicate package pin mapping: {pin_name}')
-                pads = numbers.split('/') if numbers != '*' else []
-                _need(len(set(pads)) == len(pads) and not physical.intersection(pads),
-                      'A package pad is mapped more than once')
-                physical.update(pads)
-                if logical is not None:
-                    mapping[logical] = numbers
-                else:
-                    power_pins.add(hidden)
-            _need(elements == 1 and common <= mapping.keys() | power_pins,
-                  'Unsupported package units or common pins')
-            _need(all(group <= mapping.keys() for group in pin_swap_groups),
-                  'Pin swap declaration names unmapped pins')
-            _need(len(mapping) == len(pins) and set(mapping) == {pin[0] for pin in pins},
-                  'Package mapping does not match the symbol pins')
-            # Graphic numbers may be reused annotations. CDB pin fields must use
-            # the selected package's mapping, including grouped pads and '*'.
-            pins = [(logical, mapping[logical]) for logical, _ in pins]
+            pins = _package_pins(geometry, metadata['pinouts'][package])
+        else:
+            pins = [(pin['name'], pin['number']) for pin in geometry]
         pin_offsets = {pin["name"]: pin["tip"] for pin in geometry}
         directions = {}
         for pin in geometry:
@@ -427,7 +466,8 @@ class Circuit:
     def _endpoint(self, endpoint):
         """Resolve a logical pin name or an unambiguous physical pin number."""
         if isinstance(endpoint, str):
-            endpoint = endpoint.rsplit('.', 1)
+            # References cannot contain dots, but 8051 pins such as P1.0/T2 do.
+            endpoint = endpoint.split('.', 1)
         _need(isinstance(endpoint, (tuple, list)) and len(endpoint) == 2
               and all(isinstance(value, str) and value for value in endpoint), 'Use REF.PIN or (ref, pin)')
         ref, pin = endpoint

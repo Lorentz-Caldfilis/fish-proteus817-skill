@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-13
+
+- Support the stock MCS8051 AT89C51 and AT89C52 single-unit pinouts, including typed pins and power pins present in the symbol ([#6](https://github.com/Lorentz-Caldfilis/fish-proteus817-skill/issues/6)).
+- Preserve dotted port names such as `U1.P1.0` and `U1.P1.0/T2` when connecting pins and checking nets.
+- Read and preserve length-prefixed CDB v7 instance data when reopening a schematic saved after simulation. New components start without another instance's stored data.
+
+修复 AT89C51、AT89C52 的导入和带点号端口的连线验证。仿真后保存的 51 + DS18B20 单页工程可以重新打开，另存时保留原器件的状态数据。
+
 ## 0.3.1 — 2026-11-07
 
 - Respect `DSH_HOME` during desktop setup, with `--dsh-home` taking precedence and the normal home default retained.

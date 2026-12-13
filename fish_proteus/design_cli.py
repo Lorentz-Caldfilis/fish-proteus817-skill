@@ -136,10 +136,11 @@ def _point(value):
 
 def _endpoint(value):
     if isinstance(value, str):
-        value = value.rsplit(".", 1)
+        value = value.split(".", 1)
     _need(isinstance(value, (list, tuple)) and len(value) == 2, "Use REF.PIN or [ref,pin]")
     for item in value:
         _text(item, "pin endpoint", 96)
+    return tuple(value)
 
 
 def _properties(value):
@@ -1041,12 +1042,12 @@ class DesignTask:
                     nets, parts = circuit.nets(), {x["ref"]: x for x in circuit.components()}
                     levels.append("file_verified")
                 if kind == "connected":
-                    pins = [tuple(x.rsplit(".", 1)) if isinstance(x, str) else tuple(x) for x in assertion["pins"]]
+                    pins = [_endpoint(x) for x in assertion["pins"]]
                     passed = any(set(pins) <= {tuple(pin) for pin in net} for net in nets)
                     actual = nets
                 elif kind == "isolated":
-                    first = tuple(assertion["first"].rsplit(".", 1)) if isinstance(assertion["first"], str) else tuple(assertion["first"])
-                    second = tuple(assertion["second"].rsplit(".", 1)) if isinstance(assertion["second"], str) else tuple(assertion["second"])
+                    first = _endpoint(assertion["first"])
+                    second = _endpoint(assertion["second"])
                     known = {tuple(pin) for net in nets for pin in net}
                     passed = first in known and second in known and not any({first, second} <= {tuple(pin) for pin in net} for net in nets)
                     actual = nets

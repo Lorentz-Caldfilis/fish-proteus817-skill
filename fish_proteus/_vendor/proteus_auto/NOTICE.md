@@ -15,3 +15,7 @@ The component codec also restores a requested, previously imported embedded
 definition lazily after a save/reopen, sharing the existing validated template
 constructor. Definitions are not overwritten or reimported, unused definitions
 are not eagerly parsed, and a rejected add does not change the template cache.
+
+For issue #6, the codec reads typed single-unit pinouts in both MCS8051
+declaration styles, preserves dotted port names and retains length-prefixed
+CDB model data on the original instance when reopening a saved sheet.
